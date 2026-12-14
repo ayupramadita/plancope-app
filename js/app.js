@@ -135,7 +135,75 @@ function handleEnvelope(env) {
   return env.data;
 }
 
+// ---------------------------------------------------------------------------
+// Busy guards — no double submits (duplicate data), visible progress
+// ---------------------------------------------------------------------------
+
+// Every write (POST/PUT/PATCH/DELETE) runs serialized, in order; a failed
+// write never blocks the ones behind it.
+let __writeChain = Promise.resolve();
+function enqueueWrite(op) {
+  const result = __writeChain.then(op, op);
+  __writeChain = result.then(() => {}, () => {});
+  return result;
+}
+
+const WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
+const WRITE_FREE_PATHS = ['/login', '/logout'];
+
+// Mark a button busy: disabled + spinner (+"label" text, when given).
+function busyBtn(btn, busy, label) {
+  if (!btn) return;
+  if (busy) {
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    if (label) {
+      btn.dataset.busyLabel = btn.innerHTML;
+      btn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>' + esc(label);
+    }
+  } else {
+    btn.disabled = false;
+    btn.classList.remove('is-busy');
+    if (btn.dataset.busyLabel != null) {
+      btn.innerHTML = btn.dataset.busyLabel;
+      delete btn.dataset.busyLabel;
+    }
+  }
+}
+
+// The button that submitted a form (works with the `form=""` footer buttons
+// and with implicit Enter-key submissions).
+function submitBtnOf(e, scope) {
+  return (e && e.submitter) || $('button[type="submit"]', scope || document);
+}
+
+// Global "Syncing…" pill, shown whenever any API call is in flight.
+let __pendingApi = 0;
+let __syncEl = null;
+function apiTick(delta) {
+  __pendingApi = Math.max(0, __pendingApi + delta);
+  if (!__syncEl) {
+    __syncEl = document.createElement('div');
+    __syncEl.id = 'sync-indicator';
+    __syncEl.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>Syncing…';
+    document.body.appendChild(__syncEl);
+  }
+  __syncEl.classList.toggle('visible', __pendingApi > 0);
+}
+
 async function api(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const isWrite = WRITE_METHODS.includes(method) && !WRITE_FREE_PATHS.includes(path);
+  const call = () => apiSend(path, options);
+  apiTick(1);
+  try {
+    return isWrite ? await enqueueWrite(call) : await call();
+  } finally {
+    apiTick(-1);
+  }
+}
+
+async function apiSend(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   let payload = null;
   if (options.body != null) {
@@ -510,6 +578,8 @@ function renderDashboard() {
       const item = (meeting.actionItems || []).find((a) => String(a.id) === cb.dataset.aid);
       if (!item) return;
       item.done = cb.checked;
+      cb.disabled = true;
+      cb.classList.add('is-busy');
       try {
         await api(`/meetings/${meeting.id}`, { method: 'PUT', body: JSON.stringify({ actionItems: meeting.actionItems }) });
         // Re-render so completed items leave the "Open Action Items" list immediately
@@ -518,6 +588,9 @@ function renderDashboard() {
       } catch (err) {
         toast(err.message, 'err');
         item.done = !cb.checked;
+      } finally {
+        cb.disabled = false;
+        cb.classList.remove('is-busy');
       }
     });
   });
@@ -773,6 +846,7 @@ function renderDevRows() {
         message: 'Delete this development item? This cannot be undone.',
       });
       if (!ok) return;
+      busyBtn(btn, true);
       try {
         await api(`/developments/${btn.dataset.delete}`, { method: 'DELETE' });
         await loadAll();
@@ -781,6 +855,8 @@ function renderDevRows() {
         toast('Development item deleted');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        busyBtn(btn, false);
       }
     });
   });
@@ -902,6 +978,7 @@ function renderApplications() {
           message: `Delete application "${app ? app.name : ''}"? Existing developments will keep the name as text.`,
         });
         if (!ok) return;
+        busyBtn(btn, true);
         try {
           await api(`/applications/${btn.dataset.deleteApp}`, { method: 'DELETE' });
           await loadAll();
@@ -910,6 +987,8 @@ function renderApplications() {
           toast('Application deleted');
         } catch (err) {
           toast(err.message, 'err');
+        } finally {
+          busyBtn(btn, false);
         }
       });
     });
@@ -959,6 +1038,8 @@ function openAppModal(app) {
       bindErrorClearing(modal);
       $('#app-form', modal).addEventListener('submit', async (e) => {
         e.preventDefault();
+        const submitBtn = submitBtnOf(e, modal);
+        if (submitBtn && submitBtn.disabled) return; // save already in progress
         clearFieldErrors(modal);
         const name = $('#a-name', modal).value.trim();
         if (!name) {
@@ -966,6 +1047,7 @@ function openAppModal(app) {
           return;
         }
         const payload = { name, description: $('#a-desc', modal).value.trim() };
+        busyBtn(submitBtn, true, isEdit ? 'Saving…' : 'Adding…');
         try {
           if (isEdit) {
             await api(`/applications/${app.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -981,6 +1063,8 @@ function openAppModal(app) {
         } catch (err) {
           if (err.field) showFieldError(modal, err.field, err.message);
           else toast(err.message, 'err');
+        } finally {
+          busyBtn(submitBtn, false);
         }
       });
     }
@@ -1044,6 +1128,7 @@ function renderUsers() {
         message: `Delete user "${u.username}"? They will no longer be able to sign in.`,
       });
       if (!ok) return;
+      busyBtn(btn, true);
       try {
         await api(`/users/${u.id}`, { method: 'DELETE' });
         await loadAll();
@@ -1052,6 +1137,8 @@ function renderUsers() {
         toast('User deleted');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        busyBtn(btn, false);
       }
     });
   });
@@ -1092,6 +1179,8 @@ function openUserModal(user) {
       bindPwEye(modal);
       $('#user-form', modal).addEventListener('submit', async (e) => {
         e.preventDefault();
+        const submitBtn = submitBtnOf(e, modal);
+        if (submitBtn && submitBtn.disabled) return; // save already in progress
         clearFieldErrors(modal);
         const name = $('#u-name', modal).value.trim();
         const username = $('#u-username', modal).value.trim();
@@ -1106,6 +1195,7 @@ function openUserModal(user) {
         if (bad) return;
 
         const payload = { name, username, ...(password ? { password } : {}) };
+        busyBtn(submitBtn, true, isEdit ? 'Saving…' : 'Adding…');
         try {
           if (isEdit) {
             await api(`/users/${user.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -1121,6 +1211,8 @@ function openUserModal(user) {
         } catch (err) {
           if (err.field) showFieldError(modal, err.field, err.message);
           else toast(err.message, 'err');
+        } finally {
+          busyBtn(submitBtn, false);
         }
       });
     }
@@ -1215,6 +1307,7 @@ function renderMeetings() {
         message: 'Delete this meeting and its action items? This cannot be undone.',
       });
       if (!ok) return;
+      busyBtn(btn, true);
       try {
         await api(`/meetings/${btn.dataset.deleteMeeting}`, { method: 'DELETE' });
         await loadAll();
@@ -1223,6 +1316,8 @@ function renderMeetings() {
         toast('Meeting deleted');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        busyBtn(btn, false);
       }
     });
   });
@@ -1233,12 +1328,17 @@ function renderMeetings() {
       const item = (meeting.actionItems || []).find((a) => String(a.id) === cb.dataset.aid);
       if (!item) return;
       item.done = cb.checked;
+      cb.disabled = true;
+      cb.classList.add('is-busy');
       try {
         await api(`/meetings/${meeting.id}`, { method: 'PUT', body: JSON.stringify({ actionItems: meeting.actionItems }) });
         renderMeetings();
         toast(cb.checked ? 'Action item completed' : 'Action item reopened');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        cb.disabled = false;
+        cb.classList.remove('is-busy');
       }
     });
   });
@@ -1302,12 +1402,17 @@ function renderMeetingDetail(id) {
       const item = actions.find((a) => String(a.id) === cb.dataset.aid);
       if (!item) return;
       item.done = cb.checked;
+      cb.disabled = true;
+      cb.classList.add('is-busy');
       try {
         await api(`/meetings/${meeting.id}`, { method: 'PUT', body: JSON.stringify({ actionItems: actions }) });
         renderMeetingDetail(meeting.id);
         toast(cb.checked ? 'Action item completed' : 'Action item reopened');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        cb.disabled = false;
+        cb.classList.remove('is-busy');
       }
     });
   });
@@ -1395,6 +1500,8 @@ function bindMeetingForm(onDone) {
 
   $('#meeting-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = submitBtnOf(e, form);
+    if (submitBtn && submitBtn.disabled) return; // save already in progress
     clearFieldErrors(form);
     const title = $('#m-title').value.trim();
     const date = dpVal('m-date');
@@ -1427,6 +1534,7 @@ function bindMeetingForm(onDone) {
       actionItems,
     };
 
+    busyBtn(submitBtn, true, currentEditingMeeting ? 'Saving…' : 'Adding…');
     try {
       if (currentEditingMeeting) {
         await api(`/meetings/${currentEditingMeeting.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -1441,6 +1549,8 @@ function bindMeetingForm(onDone) {
       onDone && onDone();
     } catch (err) {
       toast(err.message, 'err');
+    } finally {
+      busyBtn(submitBtn, false);
     }
   });
 }
@@ -1519,6 +1629,7 @@ function renderNotes() {
         message: 'Delete this note? This cannot be undone.',
       });
       if (!ok) return;
+      busyBtn(btn, true);
       try {
         await api(`/notes/${btn.dataset.deleteNote}`, { method: 'DELETE' });
         await loadAll();
@@ -1527,6 +1638,8 @@ function renderNotes() {
         toast('Note deleted');
       } catch (err) {
         toast(err.message, 'err');
+      } finally {
+        busyBtn(btn, false);
       }
     });
   });
@@ -1707,6 +1820,8 @@ function openDevModal(dev) {
       initDatePickers(modal);
       $('#dev-form', modal).addEventListener('submit', async (e) => {
         e.preventDefault();
+        const submitBtn = submitBtnOf(e, modal);
+        if (submitBtn && submitBtn.disabled) return; // save already in progress
         clearFieldErrors(modal);
         const feature = $('#d-feature', modal).value.trim();
         const application = $('#d-app', modal).value;
@@ -1727,6 +1842,7 @@ function openDevModal(dev) {
           deployDate: dpVal('d-deploy'),
           note: $('#d-note', modal).value.trim(),
         };
+        busyBtn(submitBtn, true, isEdit ? 'Saving…' : 'Adding…');
         try {
           if (isEdit) {
             await api(`/developments/${dev.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -1741,6 +1857,8 @@ function openDevModal(dev) {
           render();
         } catch (err) {
           toast(err.message, 'err');
+        } finally {
+          busyBtn(submitBtn, false);
         }
       });
     }
@@ -1883,6 +2001,8 @@ function renderNoteForm(noteId) {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = submitBtnOf(e, form);
+    if (submitBtn && submitBtn.disabled) return; // save already in progress
     clearFieldErrors(form);
     if (!editor.innerText.trim()) {
       showFieldError(form, 'n-text', 'Note text is required.');
@@ -1893,6 +2013,7 @@ function renderNoteForm(noteId) {
     const now = new Date().toISOString();
     const payload = { text: sanitizeHTML(text), color, updatedAt: now, ...(isEdit ? {} : { createdAt: now }) };
 
+    busyBtn(submitBtn, true, isEdit ? 'Saving…' : 'Adding…');
     try {
       if (isEdit) {
         await api(`/notes/${note.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -1906,6 +2027,8 @@ function renderNoteForm(noteId) {
       location.hash = '#/notes';
     } catch (err) {
       toast(err.message, 'err');
+    } finally {
+      busyBtn(submitBtn, false);
     }
   });
 }
@@ -2424,8 +2547,7 @@ function bindLogin() {
     const btn = $('#login-form .btn.primary');
     const err = $('#login-error');
     err.classList.remove('show');
-    btn.disabled = true;
-    btn.textContent = 'Signing in…';
+    busyBtn(btn, true, 'Signing in…');
     try {
       const res = await api('/login', {
         method: 'POST',
@@ -2440,8 +2562,7 @@ function bindLogin() {
       err.textContent = err2.message || 'Login failed';
       err.classList.add('show');
     } finally {
-      btn.disabled = false;
-      btn.textContent = 'Sign In';
+      busyBtn(btn, false);
     }
   });
 }
