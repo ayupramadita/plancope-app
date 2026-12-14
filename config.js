@@ -6,5 +6,5 @@
  * protected by the app's own login on the Apps Script side.
  */
 window.PLANCOPE_CONFIG = {
-  apiUrl: 'https://script.google.com/macros/s/AKfycbxJZ-bJBmgx5kNbBoxJbj-Sz-4Af8X-JZug1Zefc1Q6CURyWUpBnLnr2u5fIboWA8Es/exec',
+  apiUrl: 'https://script.google.com/macros/s/AKfycbxVyGevURAf7zdS6hZ1BaATFASRrKxXAgD2VCmq3e9zVvju_LLvRrJhl7VLLzhCA-aB/exec',
 };
